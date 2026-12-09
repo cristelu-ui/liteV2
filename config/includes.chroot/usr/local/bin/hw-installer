@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Instalator grafic minimal (Tk). Scaneaza PC-ul, propune distributii, permite configurare manuala."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import webbrowser
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+sys.path.insert(0, "/usr/share/hw-installer")
+import hwscan  # noqa: E402
+
+FONT = ("DejaVu Sans", 13)
+BIG = ("DejaVu Sans", 15, "bold")
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Instalator Lite")
+        self.attributes("-fullscreen", True)
+        self.bind("<Escape>", lambda e: self.attributes("-fullscreen", False))
+        st = ttk.Style(self)
+        st.theme_use("clam")
+        st.configure(".", font=FONT)
+        st.configure("TButton", padding=(18, 12))
+        st.configure("TCheckbutton", padding=6)
+        st.configure("TRadiobutton", padding=8)
+        self.hw = {}
+        self.recs = []
+        self.v = {}
+        self.page = 0
+        self.body = ttk.Frame(self, padding=20)
+        self.body.pack(fill="both", expand=True)
+        nav = ttk.Frame(self, padding=10)
+        nav.pack(fill="x", side="bottom")
+        self.btn_back = ttk.Button(nav, text="< Inapoi", command=self.back)
+        self.btn_back.pack(side="left")
+        ttk.Button(nav, text="WiFi", command=lambda: subprocess.Popen(["hw-wifi"])).pack(side="left", padx=10)
+        ttk.Button(nav, text="Terminal", command=lambda: subprocess.Popen(["lxterminal"])).pack(side="left")
+        self.btn_next = ttk.Button(nav, text="Inainte >", command=self.next)
+        self.btn_next.pack(side="right")
+        self.pages = [self.p_scan, self.p_recs, self.p_install_cfg, self.p_run]
+        self.show()
+
+    # ---------------------------------------------------------- utilitare
+    def clear(self):
+        for w in self.body.winfo_children():
+            w.destroy()
+
+    def head(self, text):
+        ttk.Label(self.body, text=text, font=BIG).pack(anchor="w", pady=(0, 12))
+
+    def show(self):
+        self.clear()
+        self.btn_back.state(["!disabled"] if self.page > 0 else ["disabled"])
+        self.btn_next.state(["!disabled"])
+        self.pages[self.page]()
+
+    def next(self):
+        if self.page == 0 and not self.collect_hw():
+            return
+        if self.page == 1:
+            if not self.choose():
+                return
+        if self.page == 2 and not self.validate_cfg():
+            return
+        self.page += 1
+        self.show()
+
+    def back(self):
+        self.page = max(0, self.page - 1)
+        self.show()
+
+    # ---------------------------------------------------------- pagina 1: hardware
+    def p_scan(self):
+        self.head("1. Configuratia calculatorului")
+        if not self.hw:
+            self.hw = hwscan.scan()
+        h = self.hw
+        ttk.Label(self.body, text="Detectat automat. Corecteaza manual daca ceva e gresit:").pack(anchor="w")
+        f = ttk.Frame(self.body)
+        f.pack(fill="x", pady=10)
+        self.v["ram"] = tk.StringVar(value=str(h["ram_mb"]))
+        self.v["x64"] = tk.BooleanVar(value=h["x86_64"])
+        self.v["pae"] = tk.BooleanVar(value=h["pae"])
+        self.v["touch"] = tk.BooleanVar(value=h["touch"])
+        self.v["bt"] = tk.BooleanVar(value=h["bluetooth"])
+        self.v["gpu"] = tk.StringVar(value=h["gpu_vendor"])
+        self.v["wifi"] = tk.StringVar(value=h["wifi_vendor"])
+        rows = [("RAM (MB):", ttk.Entry(f, textvariable=self.v["ram"], width=8)),
+                ("Placa video:", ttk.Combobox(f, textvariable=self.v["gpu"], width=14, state="readonly",
+                                              values=["intel", "amd", "nvidia", "necunoscut"])),
+                ("Placa WiFi:", ttk.Combobox(f, textvariable=self.v["wifi"], width=14, state="readonly",
+                                             values=["none", "intel", "realtek", "atheros", "broadcom", "mediatek", "marvell", "altul"]))]
+        for i, (lab, w) in enumerate(rows):
+            ttk.Label(f, text=lab).grid(row=i, column=0, sticky="w", pady=4)
+            w.grid(row=i, column=1, sticky="w", padx=10)
+        ttk.Checkbutton(f, text="Procesor 64 biti", variable=self.v["x64"]).grid(row=3, column=0, columnspan=2, sticky="w")
+        ttk.Checkbutton(f, text="Procesor cu PAE", variable=self.v["pae"]).grid(row=4, column=0, columnspan=2, sticky="w")
+        ttk.Checkbutton(f, text="Ecran tactil", variable=self.v["touch"]).grid(row=5, column=0, columnspan=2, sticky="w")
+        ttk.Checkbutton(f, text="Bluetooth", variable=self.v["bt"]).grid(row=6, column=0, columnspan=2, sticky="w")
+        info = (f"Procesor: {h['cpu']} ({h['cores']} nuclee)\nPlaca video: {', '.join(h['gpu']) or '-'}\n"
+                f"WiFi: {', '.join(h['wifi']) or '-'}\nBoot: {'UEFI' if h['efi'] else 'BIOS'}   Ecran: {h['screen'] or '-'}")
+        ttk.Label(self.body, text=info, justify="left").pack(anchor="w", pady=8)
+        ttk.Button(self.body, text="Rescaneaza", command=self.rescan).pack(anchor="w")
+
+    def rescan(self):
+        self.hw = {}
+        self.show()
+
+    def collect_hw(self):
+        try:
+            self.hw["ram_mb"] = int(self.v["ram"].get())
+        except ValueError:
+            messagebox.showerror("Eroare", "RAM trebuie sa fie un numar (MB).")
+            return False
+        self.hw["x86_64"] = self.v["x64"].get()
+        self.hw["pae"] = self.v["pae"].get()
+        self.hw["touch"] = self.v["touch"].get()
+        self.hw["bluetooth"] = self.v["bt"].get()
+        self.hw["gpu_vendor"] = self.v["gpu"].get()
+        self.hw["wifi_vendor"] = self.v["wifi"].get()
+        if self.hw["wifi_vendor"] != "none" and not self.hw["wifi"]:
+            self.hw["wifi"] = ["(introdus manual)"]
+        self.recs = hwscan.recommend(self.hw)
+        return True
+
+    # ---------------------------------------------------------- pagina 2: propuneri
+    def p_recs(self):
+        self.head("2. Distributii propuse pentru acest calculator")
+        self.v["rec"] = tk.StringVar(value=self.recs[0]["id"])
+        for r in self.recs:
+            fr = ttk.Frame(self.body)
+            fr.pack(fill="x", pady=4, anchor="w")
+            ttk.Radiobutton(fr, text=r["title"], value=r["id"], variable=self.v["rec"]).pack(anchor="w")
+            ttk.Label(fr, text=r["detail"], wraplength=self.winfo_screenwidth() - 120, foreground="#444").pack(anchor="w", padx=34)
+        self.v["edition"] = tk.StringVar(value="full")
+        ed = ttk.Frame(self.body)
+        ed.pack(anchor="w", pady=6)
+        ttk.Label(ed, text="Editie antiX:").pack(side="left")
+        for e in ("full", "base", "core"):
+            ttk.Radiobutton(ed, text=e, value=e, variable=self.v["edition"]).pack(side="left")
+
+    def choose(self):
+        self.choice = next(r for r in self.recs if r["id"] == self.v["rec"].get())
+        if self.choice["kind"] in ("download", "link"):
+            self.download_flow(self.choice)
+            return False
+        return True
+
+    def download_flow(self, r):
+        win = tk.Toplevel(self)
+        win.title(r["title"])
+        win.geometry("760x420")
+        txt = tk.Text(win, font=("DejaVu Sans Mono", 11), wrap="word")
+        txt.pack(fill="both", expand=True)
+        bar = ttk.Frame(win)
+        bar.pack(fill="x")
+
+        def log(s):
+            txt.insert("end", s + "\n")
+            txt.see("end")
+            win.update_idletasks()
+
+        if r["kind"] == "link":
+            log("Deschid pagina de descarcare in browser:\n" + r["url"])
+            subprocess.Popen(["firefox-esr", r["url"]])
+            ttk.Button(bar, text="Inchide", command=win.destroy).pack(side="right")
+            return
+        arch, ed = r["arch"], self.v["edition"].get()
+        log(f"Caut cel mai nou antiX {arch} {ed} ...")
+        res = hwscan.resolve_antix(arch, ed)
+        if not res:
+            log("Nu am putut rezolva automat (fara internet sau structura schimbata).\nDeschid pagina oficiala:\n" + hwscan.ANTIX_URL_PAGE)
+            subprocess.Popen(["firefox-esr", hwscan.ANTIX_URL_PAGE])
+            ttk.Button(bar, text="Inchide", command=win.destroy).pack(side="right")
+            return
+        url, name = res
+        log(f"Gasit: {name}\n{url}")
+        dest = os.path.expanduser(f"~/{name}")
+
+        def dl():
+            log(f"Descarc in {dest} (poate dura) ...")
+            rc = subprocess.call(["curl", "-L", "-C", "-", "--fail", "-o", dest, url])
+            if rc:
+                log("Descarcare esuata (cod %d). Reincearca sau foloseste pagina oficiala." % rc)
+                return
+            sha = subprocess.run(["sha256sum", dest], capture_output=True, text=True).stdout.split()[0]
+            log(f"\nSHA256: {sha}\nCompara-l cu valoarea de pe pagina oficiala antiX inainte de a scrie imaginea.")
+            ttk.Button(bar, text="Scrie pe alt stick USB...", command=lambda: self.write_usb(dest, win)).pack(side="left")
+
+        ttk.Button(bar, text="Descarca", command=lambda: threading.Thread(target=dl, daemon=True).start()).pack(side="left")
+        ttk.Button(bar, text="Inchide", command=win.destroy).pack(side="right")
+
+    def write_usb(self, iso, parent):
+        disks = [d for d in hwscan.list_disks() if d["removable"] and not d["is_live_usb"]]
+        if not disks:
+            messagebox.showinfo("USB", "Nu exista alt stick USB conectat (stick-ul curent nu poate fi tinta).", parent=parent)
+            return
+        win = tk.Toplevel(parent)
+        v = tk.StringVar(value=disks[0]["dev"])
+        for d in disks:
+            ttk.Radiobutton(win, text=f"{d['dev']}  {d['size_gb']} GB  {d['model']}", value=d["dev"], variable=v).pack(anchor="w", padx=12, pady=4)
+
+        def go():
+            if not messagebox.askyesno("Confirmare", f"TOATE datele de pe {v.get()} vor fi sterse. Continui?", parent=win):
+                return
+            subprocess.Popen(["lxterminal", "-e", f"sudo sh -c 'dd if=\"{iso}\" of={v.get()} bs=4M status=progress conv=fsync && sync && echo GATA; read x'"])
+            win.destroy()
+        ttk.Button(win, text="Scrie", command=go).pack(pady=10)
+
+    # ---------------------------------------------------------- pagina 3: configurare instalare
+    def p_install_cfg(self):
+        self.head("3. Instalare Debian personalizat de pe stick")
+        disks = [d for d in hwscan.list_disks() if not d["is_live_usb"]]
+        self.disks = disks
+        if not disks:
+            ttk.Label(self.body, text="Nu am gasit niciun disc tinta.", foreground="red").pack(anchor="w")
+        f = ttk.Frame(self.body)
+        f.pack(fill="x")
+        self.v["disk"] = tk.StringVar(value=disks[0]["dev"] if disks else "")
+        self.v["mode"] = tk.StringVar(value="erase")
+        self.v["rootpart"] = tk.StringVar()
+        ttk.Label(f, text="Disc:").grid(row=0, column=0, sticky="w")
+        cb = ttk.Combobox(f, textvariable=self.v["disk"], state="readonly", width=44,
+                          values=[f"{d['dev']}  ({d['size_gb']} GB {d['model']})" for d in disks])
+        cb.grid(row=0, column=1, sticky="w", padx=8, pady=4)
+        if disks:
+            cb.current(0)
+        ttk.Radiobutton(f, text="Sterge tot discul (recomandat)", value="erase", variable=self.v["mode"]).grid(row=1, column=0, columnspan=2, sticky="w")
+        ttk.Radiobutton(f, text="Foloseste o partitie existenta (formatata) si pastreaza restul:", value="partition", variable=self.v["mode"]).grid(row=2, column=0, columnspan=2, sticky="w")
+        parts = [p["dev"] + f"  ({p['size_gb']} GB {p['fstype']} {p['label']})" for d in disks for p in d["parts"]]
+        ttk.Combobox(f, textvariable=self.v["rootpart"], values=parts, width=50).grid(row=3, column=1, sticky="w", padx=8)
+        fields = [("Nume calculator:", "hostname", "lite-pc"), ("Utilizator:", "username", "user"),
+                  ("Parola:", "password", ""), ("Fus orar:", "timezone", "Europe/Bucharest"),
+                  ("Limba (locale):", "locale", "ro_RO.UTF-8"), ("Tastatura:", "keyboard", "ro")]
+        for i, (lab, key, dflt) in enumerate(fields, start=4):
+            self.v[key] = tk.StringVar(value=dflt)
+            ttk.Label(f, text=lab).grid(row=i, column=0, sticky="w", pady=3)
+            ttk.Entry(f, textvariable=self.v[key], width=30, show="*" if key == "password" else "").grid(row=i, column=1, sticky="w", padx=8)
+        self.v["autologin"] = tk.BooleanVar(value=True)
+        self.v["swap"] = tk.BooleanVar(value=self.hw["ram_mb"] <= 3072)
+        self.v["upd"] = tk.BooleanVar(value=True)
+        self.v["keepfw"] = tk.BooleanVar(value=False)
+        for text, key in [("Autologin (pornire rapida direct in desktop)", "autologin"),
+                          ("Swapfile 1 GB pe disc (in plus fata de zram)", "swap"),
+                          ("Actualizari de securitate la sfarsit, daca e internet", "upd"),
+                          ("Pastreaza TOT firmware-ul (mai sigur daca nu esti sigur de hardware)", "keepfw")]:
+            ttk.Checkbutton(f, text=text, variable=self.v[key]).grid(row=len(fields) + 4 + ["autologin", "swap", "upd", "keepfw"].index(key),
+                                                                   column=0, columnspan=2, sticky="w")
+
+    def validate_cfg(self):
+        if not self.disks:
+            return False
+        if not self.v["password"].get() or len(self.v["username"].get()) < 1:
+            messagebox.showerror("Eroare", "Completeaza utilizatorul si parola.")
+            return False
+        dev = self.v["disk"].get().split()[0]
+        msg = (f"Se va sterge TOT de pe {dev}." if self.v["mode"].get() == "erase"
+               else f"Se va formata {self.v['rootpart'].get().split()[0]}.")
+        return messagebox.askyesno("Confirmare", msg + " Continui?")
+
+    # ---------------------------------------------------------- pagina 4: instalare
+    def p_run(self):
+        self.head("4. Instalare in curs")
+        self.btn_next.state(["disabled"])
+        self.btn_back.state(["disabled"])
+        self.pb = ttk.Progressbar(self.body, maximum=100, length=600)
+        self.pb.pack(fill="x", pady=10)
+        self.lbl = ttk.Label(self.body, text="Pornesc...")
+        self.lbl.pack(anchor="w")
+        self.log = tk.Text(self.body, height=12, font=("DejaVu Sans Mono", 10))
+        self.log.pack(fill="both", expand=True, pady=8)
+        needed, sure = hwscan.needed_firmware(self.hw)
+        wm = self.choice.get("wm", "icewm")
+        cfg = {
+            "disk": self.v["disk"].get().split()[0], "mode": self.v["mode"].get(),
+            "rootpart": self.v["rootpart"].get().split()[0] if self.v["rootpart"].get() else "",
+            "hostname": self.v["hostname"].get(), "username": self.v["username"].get(),
+            "password": self.v["password"].get(), "timezone": self.v["timezone"].get(),
+            "locale": self.v["locale"].get(), "keyboard": self.v["keyboard"].get(), "wm": wm,
+            "autologin": int(self.v["autologin"].get()), "swapfile_mb": 1024 if self.v["swap"].get() else 0,
+            "keep_all_firmware": int(self.v["keepfw"].get() or not sure), "firmware": sorted(needed),
+            "online_update": int(self.v["upd"].get()),
+        }
+        fd, path = tempfile.mkstemp(suffix=".json")
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(cfg, f)
+        threading.Thread(target=self.worker, args=(path,), daemon=True).start()
+
+    def worker(self, path):
+        proc = subprocess.Popen(["sudo", "/usr/local/sbin/hw-install-backend", path], stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, bufsize=1)
+        ok = False
+        for line in proc.stdout:
+            line = line.rstrip()
+            if line.startswith("PROGRESS "):
+                _, pct, msg = line.split(" ", 2)
+                self.after(0, lambda p=int(pct), m=msg: (self.pb.configure(value=p), self.lbl.configure(text=m)))
+            elif line == "DONE":
+                ok = True
+            else:
+                self.after(0, lambda l=line: (self.log.insert("end", l + "\n"), self.log.see("end")))
+        proc.wait()
+        os.unlink(path)
+        self.after(0, lambda: self.finish(ok and proc.returncode == 0))
+
+    def finish(self, ok):
+        if ok:
+            if messagebox.askyesno("Gata", "Instalare terminata. Scoate stick-ul dupa oprire.\nRepornesc acum?"):
+                subprocess.call(["sudo", "reboot"])
+        else:
+            messagebox.showerror("Eroare", "Instalarea a esuat. Vezi jurnalul din fereastra.")
+            self.btn_back.state(["!disabled"])
+
+
+if __name__ == "__main__":
+    App().mainloop()

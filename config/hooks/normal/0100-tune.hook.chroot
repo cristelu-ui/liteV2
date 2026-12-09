@@ -1,0 +1,36 @@
+#!/bin/sh
+set -e
+# utilizator live cu autologin pe tty1
+mkdir -p /etc/systemd/system/getty@tty1.service.d
+cat > /etc/systemd/system/getty@tty1.service.d/live-autologin.conf <<'EOF'
+[Service]
+ExecStart=
+ExecStart=-/sbin/agetty --autologin user --noclear %I $TERM
+EOF
+
+# Firefox: politici de memorie redusa
+mkdir -p /usr/lib/firefox-esr/distribution
+cp /etc/firefox-esr/policies-lite.json /usr/lib/firefox-esr/distribution/policies.json 2>/dev/null || true
+
+# servicii care consuma RAM fara folos
+for s in ModemManager.service bluetooth.service cups.service cups-browsed.service apt-daily.timer apt-daily-upgrade.timer man-db.timer e2scrub_all.timer; do
+  systemctl disable "$s" 2>/dev/null || true
+done
+systemctl enable zramswap.service earlyoom.service hw-usb-drivers.service NetworkManager.service 2>/dev/null || true
+systemctl set-default multi-user.target
+systemctl mask apt-daily.service apt-daily-upgrade.service 2>/dev/null || true
+
+# jurnal doar in RAM, limitat
+mkdir -p /etc/systemd/journald.conf.d
+printf '[Journal]\nStorage=volatile\nRuntimeMaxUse=16M\n' > /etc/systemd/journald.conf.d/lite.conf
+
+# micsorare imagine: documentatie, man, locale in plus
+find /usr/share/doc -type f ! -name copyright -delete 2>/dev/null || true
+find /usr/share/doc -type d -empty -delete 2>/dev/null || true
+rm -rf /usr/share/man/* /usr/share/info/* /var/cache/apt/*.bin /var/lib/apt/lists/*
+find /usr/share/locale -mindepth 1 -maxdepth 1 ! -name 'ro*' ! -name 'en*' ! -name locale.alias -exec rm -rf {} + 2>/dev/null || true
+
+# aplicatii implicite
+update-alternatives --set x-www-browser /usr/bin/firefox-esr 2>/dev/null || true
+chmod +x /usr/local/bin/* /usr/local/sbin/* /etc/NetworkManager/dispatcher.d/90-hw-usb 2>/dev/null || true
+chmod 440 /etc/sudoers.d/hw-installer

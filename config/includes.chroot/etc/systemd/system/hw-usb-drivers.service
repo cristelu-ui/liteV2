@@ -1,0 +1,10 @@
+[Unit]
+Description=Instalare automata drivere pentru accesorii USB
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hw-usb-drivers
+TimeoutStartSec=900
+Nice=10

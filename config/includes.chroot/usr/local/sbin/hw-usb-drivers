@@ -1,0 +1,87 @@
+#!/bin/bash
+# Detecteaza accesorii USB conectate si instaleaza pachetele necesare (cand exista internet).
+# Rulat de hw-usb-drivers.service (pornit de udev la conectare si de NetworkManager la reconectare).
+LOG=/var/log/hw-usb.log
+STATE=/var/lib/hw-usb
+mkdir -p "$STATE"
+exec 9>/run/hw-usb.lock; flock -n 9 || exit 0
+log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
+notify() { for u in /run/user/*; do uid=${u##*/}; user=$(id -nu "$uid" 2>/dev/null) || continue
+  sudo -u "$user" DBUS_SESSION_BUS_ADDRESS="unix:path=$u/bus" notify-send "Drivere USB" "$1" 2>/dev/null; done; }
+
+sleep 4   # lasam kernelul sa asocieze driverele
+PKGS=""
+add() { for p in "$@"; do case " $PKGS " in *" $p "*) ;; *) PKGS="$PKGS $p";; esac; done; }
+
+for d in /sys/bus/usb/devices/*; do
+  [ -f "$d/idVendor" ] || continue
+  case "$(basename "$d")" in *:*) continue;; esac
+  vid=$(cat "$d/idVendor"); pid=$(cat "$d/idProduct"); prod=$(cat "$d/product" 2>/dev/null)
+  case "$vid" in 1d6b) continue;; esac                       # hub-uri radacina
+  [ -e "$STATE/$vid:$pid.done" ] && continue
+  classes=""; unbound=0
+  for i in "$d":*; do
+    [ -f "$i/bInterfaceClass" ] || continue
+    c=$(cat "$i/bInterfaceClass"); classes="$classes $c"
+    [ -e "$i/driver" ] || unbound=1
+  done
+  log "dispozitiv $vid:$pid '$prod' clase:$classes nelegat:$unbound"
+
+  # --- dupa vendor ---
+  case "$vid" in
+    0bda) add firmware-realtek ;;
+    148f|0e8d|0b05) add firmware-misc-nonfree ;;
+    0cf3|04ca|13d3) add firmware-atheros ;;
+    8087|8086) add firmware-iwlwifi ;;
+    0a5c|0a12) add firmware-brcm80211 bluez ;;
+    03f0) add cups printer-driver-hpcups hplip ;;
+    04a9) add cups printer-driver-gutenprint ;;
+    04b8) add cups printer-driver-escpr ;;
+    04f9) add cups printer-driver-brlaser ;;
+    056a) add xserver-xorg-input-wacom ;;
+    12d1|19d2|05c6|1199|2c7c) add usb-modeswitch modemmanager ;;
+    2672|2ca3|18d1|04e8) add mtp-tools jmtpfs gphoto2 ;;   # camere de actiune (GoPro, DJI), telefoane
+  esac
+  # --- dupa clasa ---
+  for c in $classes; do
+    case "$c" in
+      07) add cups ;;                       # imprimanta
+      06) add gphoto2 libgphoto2-6 mtp-tools ;;   # PTP / camera
+      e0) add bluez ;;                      # bluetooth / wireless
+      02|0a) [ $unbound = 1 ] && add usb-modeswitch ;;
+      0e) add v4l-utils ;;                  # webcam / camera UVC
+    esac
+  done
+  touch "$STATE/$vid:$pid.seen"
+  # interfata vendor-specific fara driver -> probabil lipseste firmware/driver
+  [ $unbound = 1 ] && NEEDFW=1
+done
+
+# firmware lipsa dupa dmesg -> instalam setul complet de firmware
+if dmesg | tail -n 300 | grep -qiE 'firmware: failed to load|Direct firmware load for .* failed'; then
+  add firmware-linux-nonfree firmware-misc-nonfree firmware-realtek firmware-atheros firmware-iwlwifi firmware-brcm80211
+  log "firmware lipsa detectat in dmesg"
+fi
+
+[ -n "$PKGS" ] || exit 0
+if ! ping -c1 -W3 deb.debian.org >/dev/null 2>&1; then
+  log "fara internet; reincerc la reconectare. Pachete: $PKGS"
+  notify "Accesoriu USB detectat. Conecteaza-te la internet pentru a instala:$PKGS"
+  exit 0
+fi
+log "instalez:$PKGS"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq >>"$LOG" 2>&1
+MISSING=""
+for p in $PKGS; do apt-cache show "$p" >/dev/null 2>&1 && INST="$INST $p" || MISSING="$MISSING $p"; done
+if apt-get install -y --no-install-recommends $INST >>"$LOG" 2>&1; then
+  for d in /sys/bus/usb/devices/*; do [ -f "$d/idVendor" ] && touch "$STATE/$(cat $d/idVendor):$(cat $d/idProduct).done"; done
+  udevadm trigger --subsystem-match=usb --action=add 2>/dev/null
+  systemctl restart bluetooth 2>/dev/null; modprobe -r btusb 2>/dev/null && modprobe btusb 2>/dev/null
+  notify "Instalat:$INST"
+else
+  log "instalare esuata"
+  notify "Instalarea driverelor a esuat. Vezi $LOG"
+fi
+[ -n "$MISSING" ] && log "pachete inexistente:$MISSING"
+exit 0

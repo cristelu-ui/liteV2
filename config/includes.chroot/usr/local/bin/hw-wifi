@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Conectare WiFi minimala (nmcli) pentru ecran tactil."""
+import subprocess
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+
+def nm(*a):
+    return subprocess.run(["nmcli", *a], capture_output=True, text=True)
+
+
+root = tk.Tk()
+root.title("WiFi")
+root.geometry("640x480")
+ttk.Style().configure(".", font=("DejaVu Sans", 13))
+lb = tk.Listbox(root, font=("DejaVu Sans", 13), activestyle="none")
+lb.pack(fill="both", expand=True, padx=8, pady=8)
+pw = tk.StringVar()
+ttk.Entry(root, textvariable=pw, show="*").pack(fill="x", padx=8)
+nets = []
+
+
+def refresh():
+    global nets
+    subprocess.run(["rfkill", "unblock", "wifi"])
+    nm("dev", "wifi", "rescan")
+    out = nm("-t", "-f", "SSID,SIGNAL,SECURITY", "dev", "wifi", "list").stdout
+    lb.delete(0, "end")
+    nets = []
+    seen = set()
+    for line in out.splitlines():
+        parts = line.rsplit(":", 2)
+        if len(parts) == 3 and parts[0] and parts[0] not in seen:
+            seen.add(parts[0])
+            nets.append(parts[0])
+            lb.insert("end", f"{parts[0]}   [{parts[1]}%]  {parts[2] or 'deschis'}")
+    if not nets:
+        lb.insert("end", "Nu s-au gasit retele (lipseste driver/firmware? vezi README)")
+
+
+def connect():
+    sel = lb.curselection()
+    if not sel or not nets:
+        return
+    cmd = ["dev", "wifi", "connect", nets[sel[0]]] + (["password", pw.get()] if pw.get() else [])
+    r = nm(*cmd)
+    if r.returncode == 0:
+        messagebox.showinfo("WiFi", "Conectat.")
+        subprocess.Popen(["systemctl", "start", "--no-block", "hw-usb-drivers.service"])
+    else:
+        messagebox.showerror("WiFi", r.stderr or r.stdout)
+
+
+bar = ttk.Frame(root)
+bar.pack(fill="x", padx=8, pady=8)
+ttk.Button(bar, text="Reimprospateaza", command=refresh).pack(side="left")
+ttk.Button(bar, text="Conecteaza", command=connect).pack(side="right")
+refresh()
+root.mainloop()

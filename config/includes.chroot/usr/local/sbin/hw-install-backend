@@ -1,0 +1,188 @@
+#!/bin/bash
+# Backend de instalare (ruleaza ca root). Citeste un fisier JSON de configuratie.
+# Emite linii "PROGRESS <procent> <mesaj>" pe stdout, citite de interfata grafica.
+set -euo pipefail
+
+CFG="${1:?lipseste fisierul de configuratie}"
+J() { python3 -c "import json,sys;d=json.load(open('$CFG'));v=d.get('$1','$2');print('' if v is None else v)"; }
+
+DISK="$(J disk '')"
+MODE="$(J mode erase)"          # erase | partition
+ROOTPART="$(J rootpart '')"
+HOSTNAME_="$(J hostname lite-pc)"
+USERNAME="$(J username user)"
+PASSWORD="$(J password '')"
+TZ_="$(J timezone Europe/Bucharest)"
+LOCALE_="$(J locale ro_RO.UTF-8)"
+KBD="$(J keyboard ro)"
+WM="$(J wm icewm)"
+AUTOLOGIN="$(J autologin 1)"
+SWAPFILE_MB="$(J swapfile_mb 1024)"
+KEEPFW="$(J keep_all_firmware 0)"
+NEEDFW="$(python3 -c "import json;print(' '.join(json.load(open('$CFG')).get('firmware',[])))")"
+ONLINE_UPDATE="$(J online_update 1)"
+T=/target
+
+p() { echo "PROGRESS $1 $2"; }
+die() { echo "ERROR $*"; exit 1; }
+
+[ "$(id -u)" = 0 ] || die "trebuie rulat ca root"
+[ -b "$DISK" ] || die "disc invalid: $DISK"
+case "$(findmnt -n -o SOURCE /run/live/medium 2>/dev/null || true)" in "$DISK"*) die "discul tinta este chiar stick-ul de pe care ai pornit";; esac
+
+EFI=0; [ -d /sys/firmware/efi ] && EFI=1
+pfx() { case "$1" in *[0-9]) echo "${1}p";; *) echo "$1";; esac; }
+P="$(pfx "$DISK")"
+
+umount -R "$T" 2>/dev/null || true
+mkdir -p "$T"
+
+# ------------------------------------------------------------ partitionare
+if [ "$MODE" = erase ]; then
+  p 2 "Partitionez $DISK"
+  wipefs -a "$DISK" >/dev/null
+  if [ $EFI = 1 ]; then
+    parted -s "$DISK" mklabel gpt mkpart ESP fat32 1MiB 513MiB set 1 esp on mkpart root ext4 513MiB 100%
+    ESP="${P}1"; ROOT="${P}2"
+  else
+    parted -s "$DISK" mklabel msdos mkpart primary ext4 1MiB 100% set 1 boot on
+    ROOT="${P}1"; ESP=""
+  fi
+  partprobe "$DISK"; udevadm settle; sleep 2
+  [ -n "$ESP" ] && mkfs.vfat -F32 -n EFI "$ESP" >/dev/null
+else
+  ROOT="$ROOTPART"; ESP=""
+  [ -b "$ROOT" ] || die "partitie invalida: $ROOT"
+  if [ $EFI = 1 ]; then
+    ESP="$(lsblk -nrpo NAME,PARTTYPE "$DISK" | awk 'tolower($2)=="c12a7328-f81f-11d2-ba4b-00a0c93ec93b"{print $1; exit}')"
+    [ -n "$ESP" ] || die "nu gasesc partitia EFI pe $DISK; foloseste modul 'sterge tot discul'"
+  fi
+fi
+
+p 5 "Formatez $ROOT (ext4)"
+mkfs.ext4 -F -q -L lite-root "$ROOT"
+mount -o noatime "$ROOT" "$T"
+if [ -n "$ESP" ]; then mkdir -p "$T/boot/efi"; mount "$ESP" "$T/boot/efi"; fi
+
+# ------------------------------------------------------------ copiere sistem
+p 8 "Copiez sistemul de pe stick"
+SRC=/run/live/rootfs/filesystem.squashfs
+[ -d "$SRC" ] || SRC=/
+rsync -aAXH --numeric-ids --info=progress2 \
+  --exclude='/proc/*' --exclude='/sys/*' --exclude='/dev/*' --exclude='/run/*' --exclude='/tmp/*' \
+  --exclude='/mnt/*' --exclude='/media/*' --exclude='/target' --exclude='/lost+found' \
+  "$SRC/" "$T/" 2>&1 | stdbuf -oL tr '\r' '\n' | while read -r line; do
+    pct="$(echo "$line" | grep -o '[0-9]\+%' | tail -n1 | tr -d % || true)"
+    if [ -n "$pct" ]; then p $((8 + pct * 55 / 100)) "Copiez fisiere ($pct%)"; fi
+  done
+mkdir -p "$T"/{proc,sys,dev,run,tmp,mnt,media}; chmod 1777 "$T/tmp"
+
+# ------------------------------------------------------------ configurare
+p 65 "Configurez sistemul"
+for d in dev dev/pts proc sys run; do mount --bind "/$d" "$T/$d"; done
+[ $EFI = 1 ] && mount -t efivarfs efivarfs "$T/sys/firmware/efi/efivars" 2>/dev/null || true
+CH() { chroot "$T" /usr/bin/env DEBIAN_FRONTEND=noninteractive LC_ALL=C "$@"; }
+
+UUID_ROOT="$(blkid -s UUID -o value "$ROOT")"
+{
+  echo "UUID=$UUID_ROOT / ext4 noatime,errors=remount-ro 0 1"
+  [ -n "$ESP" ] && echo "UUID=$(blkid -s UUID -o value "$ESP") /boot/efi vfat umask=0077 0 2"
+  echo "tmpfs /tmp tmpfs defaults,noatime,mode=1777,size=256m 0 0"
+} > "$T/etc/fstab"
+
+echo "$HOSTNAME_" > "$T/etc/hostname"
+printf '127.0.0.1 localhost\n127.0.1.1 %s\n' "$HOSTNAME_" > "$T/etc/hosts"
+ln -sf "/usr/share/zoneinfo/$TZ_" "$T/etc/localtime"; echo "$TZ_" > "$T/etc/timezone"
+grep -q "^$LOCALE_" "$T/etc/locale.gen" 2>/dev/null || echo "$LOCALE_ UTF-8" >> "$T/etc/locale.gen"
+grep -q '^en_US.UTF-8' "$T/etc/locale.gen" || echo "en_US.UTF-8 UTF-8" >> "$T/etc/locale.gen"
+CH locale-gen >/dev/null 2>&1 || true
+echo "LANG=$LOCALE_" > "$T/etc/default/locale"
+sed -i "s/^XKBLAYOUT=.*/XKBLAYOUT=\"$KBD\"/" "$T/etc/default/keyboard" 2>/dev/null || true
+mkdir -p "$T/etc/X11/xorg.conf.d"
+printf 'Section "InputClass"\n  Identifier "kbd"\n  MatchIsKeyboard "on"\n  Option "XkbLayout" "%s"\nEndSection\n' "$KBD" > "$T/etc/X11/xorg.conf.d/00-keyboard.conf"
+
+# Utilizator
+if [ "$USERNAME" != user ]; then CH userdel -r user >/dev/null 2>&1 || true; else CH userdel -r user >/dev/null 2>&1 || true; fi
+CH useradd -m -s /bin/bash -G sudo,audio,video,plugdev,netdev,cdrom,dialout "$USERNAME"
+echo "$USERNAME:$PASSWORD" | CH chpasswd
+rm -f "$T/etc/sudoers.d/live-user" "$T/etc/sudoers.d/hw-installer"
+CH passwd -l root >/dev/null 2>&1 || true
+
+# Scoatem componentele de live si instalatorul
+p 72 "Elimin componentele live"
+CH apt-get -y purge live-boot live-boot-initramfs-tools live-config live-config-systemd live-tools >/dev/null 2>&1 || true
+rm -f "$T/etc/xdg/autostart/hw-installer.desktop" "$T/etc/profile.d/hw-live-start.sh" "$T/home/user/.icewm/startup" 2>/dev/null || true
+rm -rf "$T/etc/systemd/system/getty@tty1.service.d/live-autologin.conf"
+
+# Manager de ferestre: pastram doar unul
+p 75 "Pastrez doar mediul $WM"
+for w in icewm jwm openbox; do
+  if [ "$w" != "$WM" ]; then CH apt-get -y purge "$w" >/dev/null 2>&1 || true; fi
+done
+case "$WM" in
+  icewm) echo "exec icewm-session" > "$T/home/$USERNAME/.xinitrc" ;;
+  jwm) echo "exec jwm" > "$T/home/$USERNAME/.xinitrc" ;;
+  openbox) echo "exec openbox-session" > "$T/home/$USERNAME/.xinitrc" ;;
+esac
+cat > "$T/home/$USERNAME/.bash_profile" <<'EOF'
+[ -f ~/.bashrc ] && . ~/.bashrc
+if [ -z "$DISPLAY" ] && [ "$(tty)" = /dev/tty1 ]; then exec startx; fi
+EOF
+CH chown -R "$USERNAME:$USERNAME" "/home/$USERNAME"
+
+if [ "$AUTOLOGIN" = 1 ]; then
+  mkdir -p "$T/etc/systemd/system/getty@tty1.service.d"
+  printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin %s --noclear %%I $TERM\n' "$USERNAME" \
+    > "$T/etc/systemd/system/getty@tty1.service.d/autologin.conf"
+fi
+
+# Firmware: stergem ce nu e necesar acestui PC
+if [ "$KEEPFW" != 1 ]; then
+  p 78 "Elimin firmware-ul inutil pentru acest PC"
+  KEEP=" $NEEDFW firmware-linux-free "
+  for f in $(CH dpkg-query -W -f='${Package}\n' 'firmware-*' 2>/dev/null); do
+    case "$KEEP" in *" $f "*) ;; *) CH apt-get -y purge "$f" >/dev/null 2>&1 || true ;; esac
+  done
+fi
+CH apt-get -y autoremove --purge >/dev/null 2>&1 || true
+
+# Swap pe disc (optional) + zram deja configurat din imagine
+if [ "$SWAPFILE_MB" -gt 0 ] 2>/dev/null; then
+  fallocate -l "${SWAPFILE_MB}M" "$T/swapfile" && chmod 600 "$T/swapfile" && mkswap "$T/swapfile" >/dev/null \
+    && echo "/swapfile none swap sw,pri=10 0 0" >> "$T/etc/fstab"
+fi
+
+# Serviciu de drivere USB ramane activ in sistemul instalat
+
+# ------------------------------------------------------------ bootloader
+p 82 "Instalez GRUB"
+sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="quiet loglevel=3"/' "$T/etc/default/grub"
+grep -q '^GRUB_TIMEOUT=' "$T/etc/default/grub" && sed -i 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=2/' "$T/etc/default/grub"
+grep -q '^GRUB_DISABLE_OS_PROBER' "$T/etc/default/grub" && sed -i 's/^GRUB_DISABLE_OS_PROBER=.*/GRUB_DISABLE_OS_PROBER=false/' "$T/etc/default/grub" \
+  || echo 'GRUB_DISABLE_OS_PROBER=false' >> "$T/etc/default/grub"
+
+if [ $EFI = 1 ]; then
+  if [ "$(cat /sys/firmware/efi/fw_platform_size 2>/dev/null || echo 64)" = 32 ] || ! uname -m | grep -q x86_64; then TGT=i386-efi; else TGT=x86_64-efi; fi
+  CH grub-install --target="$TGT" --efi-directory=/boot/efi --bootloader-id=lite --removable --no-nvram >/dev/null 2>&1 \
+    || CH grub-install --target="$TGT" --efi-directory=/boot/efi --bootloader-id=lite >/dev/null
+else
+  CH grub-install --target=i386-pc "$DISK" >/dev/null
+fi
+p 90 "Generez initramfs si meniul de boot"
+CH update-initramfs -u -k all >/dev/null 2>&1 || true
+CH update-grub >/dev/null 2>&1
+
+# ------------------------------------------------------------ actualizari online (optional)
+if [ "$ONLINE_UPDATE" = 1 ] && ping -c1 -W3 deb.debian.org >/dev/null 2>&1; then
+  p 93 "Actualizari de securitate (online)"
+  cp /etc/resolv.conf "$T/etc/resolv.conf" 2>/dev/null || true
+  CH apt-get update >/dev/null 2>&1 || true
+  CH apt-get -y --no-install-recommends upgrade >/dev/null 2>&1 || true
+fi
+
+p 98 "Finalizez"
+sync
+for d in run sys/firmware/efi/efivars sys proc dev/pts dev; do umount "$T/$d" 2>/dev/null || true; done
+umount -R "$T" 2>/dev/null || true
+p 100 "Instalare terminata"
+echo "DONE"

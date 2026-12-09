@@ -1,0 +1,1 @@
+user ALL=(root) NOPASSWD: /usr/local/sbin/hw-install-backend, /sbin/reboot, /usr/bin/dd, /usr/bin/sh

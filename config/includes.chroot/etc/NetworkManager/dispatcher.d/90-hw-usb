@@ -1,0 +1,4 @@
+#!/bin/sh
+# la conectarea la internet reluam instalarea driverelor ramase in asteptare
+[ "$2" = "up" ] && systemctl start --no-block hw-usb-drivers.service
+exit 0
